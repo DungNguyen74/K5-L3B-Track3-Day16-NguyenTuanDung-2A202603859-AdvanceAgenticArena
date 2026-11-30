@@ -73,22 +73,106 @@ from __future__ import annotations
 from harness.middleware import Middleware
 
 
+_MIN_CLAIM_CHARS = 12
+_ABSTAIN_ANSWER = "Không đủ căn cứ trong tài liệu đã truy xuất để trả lời câu hỏi này."
+
+
+def _observed_docs_with_line(ctx, text: str) -> list[str]:
+    """Return doc_ids of fully observed docs that contain `text` within a single line."""
+    corpus = ctx.corpus
+    if corpus is None or not text or "\n" in text:
+        return []
+    observed = ctx.observed_text
+    matches: list[str] = []
+    for doc in corpus.docs:
+        if doc.body in observed and any(text in line for line in doc.body.splitlines()):
+            matches.append(doc.doc_id)
+    return matches
+
+
+def _split_fused_claim(ctx, text: str) -> list[dict] | None:
+    """Split a contradiction-fused claim at ' và ' into two verbatim claims from two distinct docs."""
+    sep = " và "
+    start = 0
+    while True:
+        pos = text.find(sep, start)
+        if pos == -1:
+            return None
+        left = text[:pos].strip()
+        right = text[pos + len(sep) :].strip()
+        if (
+            len(left) >= _MIN_CLAIM_CHARS
+            and len(right) >= _MIN_CLAIM_CHARS
+            and "\n" not in left
+            and "\n" not in right
+            and ctx.saw(left)
+            and ctx.saw(right)
+        ):
+            left_docs = _observed_docs_with_line(ctx, left)
+            right_docs = _observed_docs_with_line(ctx, right)
+            for left_doc in left_docs:
+                for right_doc in right_docs:
+                    if left_doc != right_doc:
+                        return [
+                            {"text": left, "doc_id": left_doc},
+                            {"text": right, "doc_id": right_doc},
+                        ]
+        start = pos + 1
+
+
 class Critic(Middleware):
     """Xoá những gì bằng chứng không đỡ; abstain khi không còn gì."""
 
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        report = dict(report)
+        kept: list[dict] = []
+        dropped = 0
+        split_count = 0
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                dropped += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or len(text.strip()) < _MIN_CLAIM_CHARS:
+                dropped += 1
+                continue
+
+            if "\n" not in text and ctx.saw(text):
+                kept.append(claim)
+                continue
+
+            parts = _split_fused_claim(ctx, text)
+            if parts is not None:
+                kept.extend(parts)
+                split_count += 1
+            else:
+                dropped += 1
+
+        ctx.state["critic_dropped"] = dropped
+        ctx.state["critic_split"] = split_count
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = _ABSTAIN_ANSWER
+            return report
+
+        report["claims"] = kept
+        if split_count > 0:
+            report["abstain"] = True
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in kept
+                if isinstance(c.get("doc_id"), str) and c["doc_id"]
+            }
+        )
+        return report
